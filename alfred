@@ -1,0 +1,693 @@
+#!/usr/bin/env python3
+"""Alfred — your loyal system butler."""
+
+import time
+import math
+import random
+import subprocess
+import os
+import signal
+import sys
+from datetime import datetime
+from rich.console import Console
+from rich.live import Live
+from rich.text import Text
+from rich.panel import Panel
+from rich.table import Table
+from rich.layout import Layout
+from rich.align import Align
+from rich import box
+
+console = Console()
+
+# ── Palette ──────────────────────────────────────────────────────────────────
+
+GOLD      = "#D4AF37"
+DIM_GOLD  = "#8B7536"
+SLATE     = "#708090"
+CREAM     = "#F5F5DC"
+BAT_BLACK = "#1a1a2e"
+EMBER     = "#FF6347"
+JADE      = "#50C878"
+ICE_BLUE  = "#A0D2DB"
+DEEP_BLUE = "#16213E"
+WARN_AMB  = "#FFB347"
+
+# ── Data readers ─────────────────────────────────────────────────────────────
+
+def read_file(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except Exception:
+        return None
+
+def get_battery():
+    base = "/sys/class/power_supply/BAT0"
+    capacity     = int(read_file(f"{base}/capacity") or 0)
+    status       = read_file(f"{base}/status") or "Unknown"
+    energy_now   = int(read_file(f"{base}/energy_now") or 0)
+    energy_full  = int(read_file(f"{base}/energy_full") or 1)
+    design_full  = int(read_file(f"{base}/energy_full_design") or 1)
+    power_now    = int(read_file(f"{base}/power_now") or 0)
+    cycles       = int(read_file(f"{base}/cycle_count") or 0)
+    health       = round(energy_full / design_full * 100, 1)
+
+    if power_now > 0:
+        if status == "Discharging":
+            hours_left = energy_now / power_now
+        elif status == "Charging":
+            hours_left = (energy_full - energy_now) / power_now
+        else:
+            hours_left = None
+    else:
+        hours_left = None
+
+    watts = round(power_now / 1_000_000, 1)
+    return {
+        "capacity": capacity,
+        "status": status,
+        "health": health,
+        "watts": watts,
+        "hours_left": hours_left,
+        "cycles": cycles,
+    }
+
+def get_network():
+    iface = "wlan0"
+    rx_path = f"/sys/class/net/{iface}/statistics/rx_bytes"
+    tx_path = f"/sys/class/net/{iface}/statistics/tx_bytes"
+    rx = int(read_file(rx_path) or 0)
+    tx = int(read_file(tx_path) or 0)
+
+    signal_level = -100
+    link_quality = 0
+    essid = "Unknown"
+    freq = ""
+    bitrate = ""
+    try:
+        out = subprocess.check_output(["iwconfig", iface], stderr=subprocess.DEVNULL).decode()
+        for line in out.splitlines():
+            if "ESSID:" in line:
+                essid = line.split('ESSID:"')[1].split('"')[0] if 'ESSID:"' in line else "Hidden"
+            if "Frequency:" in line:
+                freq = line.split("Frequency:")[1].split("  ")[0].strip()
+            if "Bit Rate=" in line:
+                bitrate = line.split("Bit Rate=")[1].split("   ")[0].strip()
+            if "Signal level=" in line:
+                signal_level = int(line.split("Signal level=")[1].split(" ")[0])
+            if "Link Quality=" in line:
+                parts = line.split("Link Quality=")[1].split(" ")[0]
+                num, den = parts.split("/")
+                link_quality = int(num) / int(den) * 100
+    except Exception:
+        pass
+
+    return {
+        "essid": essid,
+        "freq": freq,
+        "bitrate": bitrate,
+        "signal_dbm": signal_level,
+        "link_quality": round(link_quality),
+        "rx_bytes": rx,
+        "tx_bytes": tx,
+    }
+
+def format_bytes(b):
+    for unit in ["B", "KB", "MB", "GB", "TB"]:
+        if b < 1024:
+            return f"{b:.1f} {unit}"
+        b /= 1024
+    return f"{b:.1f} PB"
+
+def format_speed(bps):
+    if bps < 1024:
+        return f"{bps:.0f} B/s"
+    elif bps < 1024 * 1024:
+        return f"{bps/1024:.1f} KB/s"
+    else:
+        return f"{bps/1024/1024:.1f} MB/s"
+
+# ── Visual builders ──────────────────────────────────────────────────────────
+
+TICK = 0
+
+def bat_spark_char(pct):
+    sparks = "▁▂▃▄▅▆▇█"
+    idx = min(int(pct / 100 * (len(sparks) - 1)), len(sparks) - 1)
+    return sparks[idx]
+
+def make_bar(pct, width=30, fill_color=JADE, empty_color="#333333", glow=False):
+    filled = int(pct / 100 * width)
+    t = Text()
+    for i in range(width):
+        if i < filled:
+            if glow and i == filled - 1:
+                t.append("█", style=f"bold {fill_color}")
+            else:
+                t.append("█", style=fill_color)
+        else:
+            t.append("░", style=empty_color)
+    return t
+
+def breathing_dot(t):
+    phase = (math.sin(t * 3.0) + 1) / 2
+    if phase > 0.5:
+        return Text("●", style=f"bold {JADE}")
+    else:
+        return Text("●", style=f"{DIM_GOLD}")
+
+def make_signal_bars(quality):
+    bars = 5
+    filled = max(1, int(quality / 100 * bars))
+    t = Text()
+    heights = ["▂", "▃", "▅", "▆", "█"]
+    for i in range(bars):
+        if i < filled:
+            t.append(heights[i], style=f"bold {ICE_BLUE}")
+        else:
+            t.append(heights[i], style="#333333")
+    return t
+
+def net_activity_wave(history, width=25, color=ICE_BLUE):
+    if not history:
+        return Text("─" * width, style="#333333")
+    mx = max(history) if max(history) > 0 else 1
+    sparks = "▁▂▃▄▅▆▇█"
+    t = Text()
+    display = history[-width:]
+    pad = width - len(display)
+    for _ in range(pad):
+        t.append("▁", style="#333333")
+    for val in display:
+        idx = min(int(val / mx * (len(sparks) - 1)), len(sparks) - 1)
+        t.append(sparks[idx], style=color)
+    return t
+
+# ── Alfred's commentary ─────────────────────────────────────────────────────
+
+def alfred_battery_quip(bat):
+    cap = bat["capacity"]
+    status = bat["status"]
+
+    if status == "Charging":
+        return random.choice([
+            "Recharging the Batsuit's reserves, sir. Do try to stay put for once — I've laid out tea and the evening paper, though I suspect you'll ignore both.",
+            "Power flowing in at a respectable rate. Might I suggest you take this rare opportunity to sit down? Your knees will thank you in a decade, Master Wayne.",
+            "The cell replenishes itself with admirable discipline. If only you showed the same restraint when it comes to leaping off buildings at three in the morning.",
+            "Electrons marching dutifully back into formation, sir. A small army of them, really. Rather better organised than your last encounter with the League of Assassins.",
+            "Patience, Master Wayne. Even the Batcave wasn't built in a day, though your father did try. I've prepared a light supper while we wait for the reserves to climb.",
+            "Charging steadily and without complaint, which is more than I can say for most things in this household. Shall I press your cape in the interim?",
+            "The power returns, sir, as do you — inevitably, inexorably, and usually bleeding — to trouble. But for now, let us enjoy this moment of quiet restoration.",
+            "Current flowing beautifully. I've taken the liberty of putting the kettle on. Earl Grey, your mother's favourite. The charge should be done by the second cup.",
+            "A watched battery never charges, or so the saying goes. I've found the same applies to soufflés, stock portfolios, and your willingness to take medical advice seriously.",
+            "Plugged in and recovering nicely. Much like yourself after a night in the Narrows, though the battery has the good sense not to go back for a second round.",
+            "The reserves climb steadily upward. A rare moment of peace and progress — do savour it, sir, before Gotham inevitably decides otherwise.",
+            "Power intake nominal and ahead of schedule. I do wish your personal recovery from patrol injuries were half as predictable or efficient, Master Wayne.",
+            "Every electron accounted for and in its proper place, sir. I run a tight ship, even when the captain insists on punching sharks.",
+            "The cell drinks deeply, sir. I know the feeling — it's been one of those weeks. Shall I fetch something from the cellar while we wait?",
+            "Charging proceeds without incident, which makes it the most uneventful thing to happen in this house since... well, I genuinely cannot recall, sir.",
+        ])
+    if cap > 80:
+        return random.choice([
+            "Reserves are ample, sir. The night stretches out before you like a promise, and for once you have the power to keep it. Do be careful out there.",
+            "Fully operational and brimming with potential, Master Wayne. Gotham won't know what hit it — though the tabloids will certainly have theories by morning.",
+            "Power to spare, sir. I trust you'll use it wisely, though experience has taught me to prepare for the alternative. Your spare cape is pressed and ready.",
+            "The cell is positively robust, not unlike Master Dick after his third espresso. All systems are nominal and I daresay we're ready for whatever the night brings.",
+            "Peak condition across the board, Master Wayne. The envy of any power grid in the Western hemisphere. Even Lucius would nod approvingly at these readings.",
+            "Abundant reserves at your disposal, sir. The rogues gallery hasn't a chance tonight, though I suspect they'll try regardless. They always do.",
+            "Topped off and ready for action, like a proper English breakfast before a long day. I've taken the liberty of ensuring everything is in order for your patrol.",
+            "The battery is as full as your schedule is reckless, sir. One of these things gives me comfort; I shall let you guess which.",
+            "Charged and dangerous, Master Wayne. Rather like yourself on a good evening, before the inevitable complications arise. Do enjoy the calm while it lasts.",
+            "Operating at peak efficiency, which represents a rare and beautiful alignment between your equipment's performance and my recommendations. I'm savouring the moment.",
+            "Positively humming with energy, sir, as is Gotham's underworld, I suspect. The difference is that we are prepared. They merely think they are.",
+            "The reserves would make Wayne Enterprises' quarterly earnings report green with envy. Full to bursting and eager to serve, much like myself on a good day.",
+            "Everything reads green across the board, sir. A fully charged cell, a clear night, and a city that needs you. The stage is set, Master Wayne.",
+            "Power reserves are exemplary. I've double-checked everything twice, because that is what I do. You are cleared for whatever heroics you have in mind tonight.",
+            "Magnificent reserves, sir. The kind of abundance that makes a butler feel almost optimistic. Almost. I've still packed the emergency kit, naturally.",
+        ])
+    if cap > 50:
+        return random.choice([
+            "A comfortable reserve, sir. No cause for alarm — yet. Though in my experience, 'yet' tends to arrive sooner than expected when you're involved, Master Wayne.",
+            "Half a tank, if you will. Enough for a few more villains, a rooftop chase or two, and perhaps even a moment of quiet contemplation. One can dream.",
+            "Steady as she goes, sir. I shall keep a watchful eye on the levels while you keep a watchful eye on the city. A fair division of labour, I think.",
+            "Middling reserves, rather like Gotham's moral compass — pointing in the right direction more often than not, but prone to the occasional wobble under pressure.",
+            "We're at the halfway mark, Master Wayne. A sensible person might plan ahead and conserve energy. I mention this knowing full well who I'm addressing.",
+            "Sufficient for now, sir, though 'now' has a terrible habit of changing without notice in this line of work. I'd keep one eye on the gauge if I were you.",
+            "The glass is half full, sir. Or half empty, depending on whether one is an optimist, a pessimist, or a butler who has seen far too much. I leave the interpretation to you.",
+            "Moderate reserves, Master Wayne. Enough for a patrol, perhaps not a full-scale war with the criminal underworld. Do try to keep tonight on the smaller side.",
+            "Holding steady at a reasonable level. I've seen worse odds, sir — usually involving you, a warehouse full of henchmen, and a conspicuous absence of backup.",
+            "We're comfortably in the middle ground. Like a butler, sir — always positioned between extremes, maintaining balance so that others may be reckless.",
+            "Not flush, not famished. The Goldilocks zone of battery life, if you will. Just right for an evening's work, provided the evening cooperates.",
+            "Adequate reserves that should serve you well if managed with a modicum of restraint. I realise I'm asking for the impossible, but hope springs eternal, sir.",
+            "The cell holds firm, rather like my composure during your more spectacular escapades. Both of us have our limits, however. Do keep that in mind.",
+            "Enough power for a good evening's work, Master Wayne. Do pace yourself — a novel concept, I know, but one I continue to champion with misplaced optimism.",
+            "Serviceable reserves, sir. I shan't panic just yet. I save my panicking for when you radio in saying 'slight change of plans,' which never means anything slight.",
+        ])
+    if cap > 25:
+        return random.choice([
+            "Running a touch low, Master Wayne. Do consider a recharge before the situation becomes what you would call 'interesting' and I would call 'entirely preventable.'",
+            "The reserves thin, sir, like patience at a Wayne Enterprises board meeting. Even Batman needs a pit stop now and then. There is no shame in it.",
+            "I would gently suggest finding a power source in the near future, sir. And when I say 'gently suggest,' I mean with all the urgency my British restraint will allow.",
+            "We're entering uncomfortable territory, if I may say so. The kind of territory where one starts making contingency plans and eyeing the nearest power outlet.",
+            "The battery dwindles, sir, much like my patience for rooftop antics performed on a nearly empty charge. Please do consider the charger. I've set it out for you.",
+            "Lower than I'd prefer, Master Wayne. And I prefer quite a lot of power, having learned from decades of service that you will always need more than expected.",
+            "A quarter tank and falling, sir. Shall I prepare the charger? I've already laid the cable out, truth be told. I had a feeling about tonight.",
+            "The reserves are thinning, sir, like Commissioner Gordon's hairline and my faith that you'll ever take a night off. One adapts, but one also worries.",
+            "Getting lean, Master Wayne. The kind of lean that makes a prudent man think about heading home. You are not a prudent man, but I live in hope.",
+            "I'd classify this as 'mildly concerning,' sir. You'd classify it as 'fine.' We've had this disagreement before. History suggests I'm usually right about these things.",
+            "Power reserves are waning, much like the daylight. Might we curtail the evening's more ambitious activities and focus on getting home in one piece?",
+            "Running low, sir. Even the Tumbler knows when to refuel, and that vehicle has none of your stubbornness. A remarkable engineering achievement in that regard.",
+            "Dipping below comfort levels, Master Wayne. Not that you're terribly familiar with comfort levels — yours or mine — but I thought I'd mention it regardless.",
+            "The cell grows weary, sir, as do I on occasion, though I would never admit it under normal circumstances. These are not normal circumstances. Please charge.",
+            "We're on borrowed time, Master Wayne. I'd suggest borrowed power instead. There's an outlet not far from here, metaphorically speaking, and your cable is in the bag.",
+        ])
+    return random.choice([
+        "Sir, I must insist — we are critically low. The cave awaits, the charger awaits, and my nerves await some small measure of relief. Do not test them further.",
+        "Master Wayne, this is no time for heroics. Plug in immediately. I did not spend forty years in service to watch you go dark over something this preventable.",
+        "Dangerously depleted, sir. Even the Batmobile wouldn't run on fumes like this, and it has considerably less sense than I'm crediting you with at this moment.",
+        "We are running on little more than stubbornness and hope, sir. Both admirable qualities in a vigilante, neither particularly useful as a power source.",
+        "Critical levels, Master Wayne. If this cell were a patient, I'd be calling next of kin and preparing my most sympathetic expression. Find a charger. Now, sir.",
+        "The battery is gasping its last, sir. Do show it some mercy — it has served you faithfully, which is more than can be said for most of Gotham's elected officials.",
+        "I have seen you face the Joker, Bane, and a tax audit with more resources than this. The charger is not optional at this point. It is a medical necessity.",
+        "Virtually empty, sir. Might I remind you that 'dead' is not a goal we aspire to — not for the battery, not for the mission, and certainly not for you.",
+        "The cell is on its last legs, Master Wayne. Much like my nerves, frankly, which have endured decades of your particular brand of lifestyle choices.",
+        "Power failure is imminent, sir. I do hope you've saved your work, backed up your files, and made peace with the possibility of sitting in the dark.",
+        "Sir, we are one notification away from total darkness. Literal, absolute darkness. I am not being dramatic. I am being precisely as alarmed as the situation warrants.",
+        "Scraping the bottom of the barrel, Master Wayne. The barrel is empty. The barrel has been empty. Find a socket before I'm forced to resort to stern language.",
+        "Emergency levels, sir. Even my legendary calm — cultivated over decades of Wayne family service — has its limits. We are approaching those limits at speed.",
+        "The battery begs for mercy, sir, and I beg alongside it. Two voices in the wilderness, calling out for the simple salvation of a power outlet.",
+        "We're running on thoughts and prayers, Master Wayne. Mostly prayers. Mine, specifically, offered silently while maintaining an expression of professional composure.",
+    ])
+
+def alfred_net_quip(net):
+    q = net["link_quality"]
+    if q > 75:
+        return random.choice([
+            "Excellent signal, sir. Oracle herself would approve, and she is not easily impressed — particularly by infrastructure she didn't build personally.",
+            "Crystal clear connection across all channels. The digital world is at your fingertips tonight, Master Wayne. Do try to use it for something constructive.",
+            "Splendid reception, sir. Your network is as reliable as my service — which is to say, impeccable, consistent, and entirely taken for granted.",
+            "A flawless link, Master Wayne. The Batcomputer would be proud, and Lucius would likely want to run diagnostics just to confirm it's not a fluke.",
+            "Impeccable connectivity tonight. Data flows like a well-poured Darjeeling — smooth, warm, and exactly where it should be. A butler can appreciate such things.",
+            "Strong signal on all frequencies. Every packet arriving punctually and in good order, as is only proper. The digital equivalent of a well-run household.",
+            "Peak reception, sir. I dare say even Wayne Tower's dedicated communications array doesn't perform much finer than this on its best day.",
+            "Magnificent signal strength — the digital equivalent of a clear Gotham night, which is to say, rare and beautiful and probably about to be ruined by something.",
+            "The network performs admirably, Master Wayne. Not unlike myself, if I may be permitted a moment of professional pride. Every connection crisp and responsive.",
+            "Top-tier signal quality. Your enemies' encrypted chatter won't know what hit it. Though I'd recommend discretion regardless — old habits and all that.",
+            "Pristine connectivity, sir. The information superhighway stretches out before you, unobstructed and inviting. A digital red carpet, if you will.",
+            "A signal this strong could reach the Watchtower and back, sir. Not that I'm suggesting we test that theory — the long-distance charges would be astronomical.",
+            "The wireless performs beyond all reasonable expectations tonight. A pleasant rarity in a world that so often disappoints. I shall enjoy it while it lasts.",
+            "Strong as Gotham steel and twice as dependable, sir. This connection won't let you down, which puts it ahead of most people and institutions in this city.",
+            "Everything flowing beautifully through the airwaves, Master Wayne. If only Gotham's actual infrastructure worked half this well. One can dream, I suppose.",
+        ])
+    if q > 50:
+        return random.choice([
+            "A serviceable signal, sir. Not my finest tea, but it will do for the work at hand. I'd keep expectations modest and transmissions reasonably brief.",
+            "The connection holds steady, though I've seen better days — and better signals. It reminds me of Gotham itself: functional, but perpetually underperforming.",
+            "Adequate for most operations, Master Wayne. I'd avoid streaming the opera or downloading anything particularly large, but routine work should proceed without issue.",
+            "Middling reception, sir. Functional but lacking the elegance I'd prefer. Rather like a suit off the rack — it serves its purpose, but one notices the difference.",
+            "The signal is passable, Master Wayne. Rather like Gotham's public transportation — it gets you where you're going, eventually, with occasional unexplained delays.",
+            "Decent enough connectivity, sir. I wouldn't trust it with the family silver or anything mission-critical, but for everyday correspondence it should suffice.",
+            "The link persists, if without particular enthusiasm or distinction. Much like Monday mornings — present, accounted for, and entirely lacking in sparkle.",
+            "Moderate reception across the board. Good enough for browsing and correspondence, questionable for anything that requires the full might of the Batcomputer.",
+            "The connection holds, sir, with the weary grace of a tired acrobat completing their routine. It works, but one watches with a certain nervous anticipation.",
+            "Not the strongest signal I've recorded, but certainly not the weakest. A thoroughly average reading — the Tuesday afternoon of network performance, if you will.",
+            "The network does its duty without flair but without failure, sir. I can respect that. Quiet competence is an undervalued quality in this city.",
+            "A middling link, Master Wayne. I'd save the heavy downloads and surveillance feeds for a stronger connection. Light work only, if you please.",
+            "Functional connectivity, sir. Like most things in Gotham — barely adequate, yet somehow sufficient. We make do with what the airwaves provide us.",
+            "The signal is... present. I suppose that's something to be grateful for. I'm told gratitude is good for the constitution, though I have my doubts tonight.",
+            "Reception could be better, could be worse, sir. I choose to remain cautiously optimistic, a position I've perfected over four decades of Wayne family service.",
+        ])
+    if q > 25:
+        return random.choice([
+            "The signal wavers, Master Wayne, like Gotham's faith in its politicians — still technically there, but growing thinner by the moment. I'd keep transmissions brief.",
+            "Rather spotty, I'm afraid. Perhaps move closer to the access point, sir? I realise that's not always practical mid-patrol, but the physics of radio waves are unyielding.",
+            "Unreliable at best, sir. I'd hold off on any critical transmissions until conditions improve. The last thing we need is a garbled message at the wrong moment.",
+            "The connection stutters and stumbles, Master Wayne, like a confession at the GCPD — fragments of truth separated by long, uncomfortable silences.",
+            "Weak signal, sir. I'm receiving more static than substance, I'm afraid. The airwaves tonight are as uncooperative as a Blackgate inmate during roll call.",
+            "The link is tenuous at best, Master Wayne. A strong breeze, a passing lorry, or an ill-timed microwave might finish it off entirely. Tread carefully with your data.",
+            "Patchy reception, sir. Not ideal for the logistics of crime-fighting, which — as I have mentioned before — does rely rather heavily on reliable communications.",
+            "The signal flickers like a candle in the Narrows — still burning, but one holds little confidence it will last the night. I'd have a backup plan ready.",
+            "Poor connectivity, Master Wayne. I'd compare it unfavourably to Arkham's rehabilitation programmes: well-intentioned, intermittent, and ultimately unreliable.",
+            "Struggling to maintain the link, sir, much like Gotham's crumbling infrastructure. The parallel is depressing, but the analogy is unfortunately quite precise.",
+            "The network wheezes and gasps, Master Wayne. I know the feeling — I've had evenings like this myself, though I recover more gracefully.",
+            "A fragile signal, sir. I wouldn't trust it with a shopping list, let alone intelligence briefings or surveillance data. Use it sparingly and with low expectations.",
+            "Reception is deteriorating steadily, Master Wayne. Perhaps we should consider relocating to a position with better line of sight? Just a thought from your humble butler.",
+            "The connection is held together by optimism and not much else, sir. I'm optimistic by nature, but even I have limits when the signal drops this low.",
+            "Signal integrity is compromised, sir. I'd avoid anything mission-critical on this link. Casual browsing, perhaps. Coordinating a raid on a villain's lair, certainly not.",
+        ])
+    return random.choice([
+        "Virtually no signal, sir. We might as well be using carrier pigeons, and frankly, I suspect the pigeons would offer better throughput at this point.",
+        "I'm afraid the network has all but abandoned us, Master Wayne. We are cast adrift on a sea of static, with nothing but each other for company.",
+        "The signal is... aspirational at best, sir. It aspires to exist. It aspires to carry data. It achieves neither with any consistency. Dark times indeed.",
+        "We have lost contact with civilisation, Master Wayne. Not for the first time, I might add, though usually it's by choice rather than by catastrophic signal failure.",
+        "No signal to speak of, sir. We are digitally marooned on an island of dead air. I'd send an SOS, but there's nothing to send it through.",
+        "The connection has gone the way of the dodo, sir. Extinct, mourned briefly, and ultimately replaced by nothing whatsoever. My sincere condolences.",
+        "Complete signal failure across all channels. Even smoke signals would represent a technological upgrade at this juncture. I am not exaggerating, Master Wayne.",
+        "The network has forsaken us entirely, sir. We are alone in the static, two souls adrift in a digital wasteland. I shall put the kettle on.",
+        "I'm receiving nothing, Master Wayne. Absolutely nothing. The void stares back, as they say, and tonight it doesn't even have the courtesy to buffer.",
+        "Zero connectivity, sir. Might I suggest the ancient and noble art of face-to-face conversation? It requires no bandwidth, though it does demand patience.",
+        "The airwaves are as silent as a Gotham graveyard at midnight, sir. Not a packet stirs. Not a byte moves. We are thoroughly and completely disconnected.",
+        "No signal whatsoever, Master Wayne. We're as isolated as Mr. Freeze's heart — cold, alone, and entirely cut off from the warmth of human connection.",
+        "The connection has expired, sir. I'd hold a small funeral service if I had the bandwidth, but given the circumstances, a moment of silence will have to suffice.",
+        "Flatlined, Master Wayne. The network is clinically deceased. Time of death: just now. Cause of death: whatever passes for telecommunications infrastructure in this area.",
+        "Absolute radio silence on every frequency, sir. Even the Bat-Signal would struggle to cut through this particular void. We are well and truly on our own tonight.",
+    ])
+
+def alfred_greeting():
+    hour = datetime.now().hour
+    if hour < 6:
+        return "Burning the midnight oil again, Master Wayne? I've prepared the usual."
+    if hour < 12:
+        return "Good morning, Master Wayne. I trust you slept — however briefly."
+    if hour < 17:
+        return "Good afternoon, sir. The city is quiet... for now."
+    if hour < 21:
+        return "Good evening, Master Wayne. The night shift approaches."
+    return "The witching hour draws near, sir. Gotham stirs."
+
+# ── Main render ──────────────────────────────────────────────────────────────
+
+rx_history = []
+tx_history = []
+prev_rx = 0
+prev_tx = 0
+bat_quip_text = ""
+net_quip_text = ""
+quip_start_time = 0.0
+quip_duration = 25.0
+CHARS_PER_SECOND = 12
+last_data_poll = 0.0
+cached_bat = None
+cached_net = None
+cached_rx_speed = 0
+cached_tx_speed = 0
+
+BAT_LOGO = r"""
+     ╔══════════╗
+     ║ ████████ ║▐
+     ║ ████████ ║▐
+     ╚══════════╝
+"""
+
+def poll_data():
+    global prev_rx, prev_tx, rx_history, tx_history
+    global cached_bat, cached_net, cached_rx_speed, cached_tx_speed, last_data_poll
+
+    now = time.time()
+    if cached_bat is not None and now - last_data_poll < 1.0:
+        return
+    last_data_poll = now
+
+    cached_bat = get_battery()
+    cached_net = get_network()
+
+    cached_rx_speed = max(0, cached_net["rx_bytes"] - prev_rx) if prev_rx > 0 else 0
+    cached_tx_speed = max(0, cached_net["tx_bytes"] - prev_tx) if prev_tx > 0 else 0
+    prev_rx = cached_net["rx_bytes"]
+    prev_tx = cached_net["tx_bytes"]
+    rx_history.append(cached_rx_speed)
+    tx_history.append(cached_tx_speed)
+    if len(rx_history) > 60:
+        rx_history.pop(0)
+        tx_history.pop(0)
+
+def render():
+    global bat_quip_text, net_quip_text, quip_start_time
+
+    poll_data()
+    bat = cached_bat
+    net = cached_net
+    rx_speed = cached_rx_speed
+    tx_speed = cached_tx_speed
+
+    now = time.time()
+    if quip_start_time == 0.0 or (now - quip_start_time) >= quip_duration:
+        bat_quip_text = alfred_battery_quip(bat)
+        net_quip_text = alfred_net_quip(net)
+        quip_start_time = now
+
+    elapsed = now - quip_start_time
+    chars_to_show = int(elapsed * CHARS_PER_SECOND)
+    bat_quip_visible = bat_quip_text[:chars_to_show]
+    net_quip_visible = net_quip_text[:chars_to_show]
+    bat_cursor = "▌" if chars_to_show < len(bat_quip_text) else ""
+    net_cursor = "▌" if chars_to_show < len(net_quip_text) else ""
+
+    try:
+        width = os.get_terminal_size().columns
+    except OSError:
+        width = 80
+
+    # ── Greeting ──
+    greeting = alfred_greeting()
+    now_str = datetime.now().strftime("%A, %B %d — %H:%M:%S")
+
+    header_text = Text()
+    header_text.append("  ⚜  ", style=f"bold {GOLD}")
+    header_text.append("A L F R E D", style=f"bold {GOLD}")
+    header_text.append("  ⚜\n", style=f"bold {GOLD}")
+    header_text.append(f"  {greeting}\n", style=f"italic {CREAM}")
+    header_text.append(f"  {now_str}", style=f"{SLATE}")
+
+    header = Panel(
+        Align.center(header_text),
+        border_style=DIM_GOLD,
+        box=box.DOUBLE_EDGE,
+        padding=(0, 1),
+    )
+
+    # ── Battery panel ──
+    cap = bat["capacity"]
+    if cap > 60:
+        bat_color = JADE
+    elif cap > 30:
+        bat_color = WARN_AMB
+    else:
+        bat_color = EMBER
+
+    bat_icon = "⚡" if bat["status"] == "Charging" else "🔋"
+    pulse = breathing_dot(now) if bat["status"] == "Charging" else Text("●", style=bat_color)
+
+    bat_text = Text()
+    bat_text.append(f"  {bat_icon} ", style="bold")
+    bat_text.append(f"POWER CELL", style=f"bold {CREAM}")
+    bat_text.append(f"  {bat['status'].upper()}", style=f"bold {bat_color}")
+    bat_text.append("  ")
+    bat_text.append_text(pulse)
+    bat_text.append("\n\n")
+
+    bat_text.append("  ")
+    bat_text.append(f"  {cap}%  ", style=f"bold {bat_color}")
+    bat_text.append_text(make_bar(cap, width=32, fill_color=bat_color, glow=True))
+    bat_text.append("\n\n")
+
+    bat_table = Table(show_header=False, box=None, padding=(0, 2), expand=False)
+    bat_table.add_column(style=SLATE, width=14)
+    bat_table.add_column(style=f"bold {CREAM}", width=20)
+    bat_table.add_row("  Draw", f"{bat['watts']}W")
+    if bat["hours_left"] is not None:
+        h = int(bat["hours_left"])
+        m = int((bat["hours_left"] - h) * 60)
+        time_style = EMBER if (h == 0 and m < 30) else WARN_AMB if h < 1 else CREAM
+        bat_table.add_row("  Remaining", Text(f"{h}h {m}m", style=f"bold {time_style}"))
+    bat_table.add_row("  Health", f"{bat['health']}%")
+    bat_table.add_row("  Cycles", f"{bat['cycles']}")
+
+    bat_text.append_text(Text.from_ansi(console.export_text() if False else ""))
+
+    bat_body = Table.grid(expand=True)
+    bat_body.add_row(bat_text)
+    bat_body.add_row(bat_table)
+    bat_quip_display = Text()
+    bat_quip_display.append(f"\n  \"{bat_quip_visible}", style=f"italic {DIM_GOLD}")
+    if bat_cursor:
+        bat_quip_display.append(bat_cursor, style=f"bold {GOLD}")
+    else:
+        bat_quip_display.append("\"", style=f"italic {DIM_GOLD}")
+    bat_body.add_row(bat_quip_display)
+
+    bat_panel = Panel(
+        bat_body,
+        title=Text(" ◈ RESERVES ◈ ", style=f"bold {GOLD}"),
+        border_style=DIM_GOLD,
+        box=box.ROUNDED,
+        padding=(1, 1),
+    )
+
+    # ── Network panel ──
+    sig = net["link_quality"]
+    if sig > 65:
+        sig_color = ICE_BLUE
+    elif sig > 35:
+        sig_color = WARN_AMB
+    else:
+        sig_color = EMBER
+
+    net_text = Text()
+    net_text.append("  📡 ", style="bold")
+    net_text.append("COMMS LINK", style=f"bold {CREAM}")
+    net_text.append(f"  {net['essid']}", style=f"bold {sig_color}")
+    net_text.append("\n\n")
+
+    net_text.append("  Signal  ")
+    net_text.append_text(make_signal_bars(sig))
+    net_text.append(f"  {sig}%", style=f"bold {sig_color}")
+    net_text.append(f"  ({net['signal_dbm']} dBm)", style=SLATE)
+    net_text.append("\n")
+    net_text.append(f"  {net['freq']}  •  {net['bitrate']}", style=SLATE)
+    net_text.append("\n\n")
+
+    net_table = Table(show_header=False, box=None, padding=(0, 2), expand=False)
+    net_table.add_column(style=SLATE, width=14)
+    net_table.add_column(width=32)
+
+    rx_wave = Text("  ↓ ")
+    rx_wave.style = JADE
+    rx_wave_graph = net_activity_wave(rx_history, width=22, color=JADE)
+    rx_combined = Text()
+    rx_combined.append_text(rx_wave)
+    rx_combined.append_text(rx_wave_graph)
+
+    tx_wave = Text("  ↑ ")
+    tx_wave.style = EMBER
+    tx_wave_graph = net_activity_wave(tx_history, width=22, color=EMBER)
+    tx_combined = Text()
+    tx_combined.append_text(tx_wave)
+    tx_combined.append_text(tx_wave_graph)
+
+    net_table.add_row("  Download", Text(f"{format_speed(rx_speed)}", style=f"bold {JADE}"))
+    net_table.add_row("  ", rx_combined)
+    net_table.add_row("  Upload", Text(f"{format_speed(tx_speed)}", style=f"bold {EMBER}"))
+    net_table.add_row("  ", tx_combined)
+    net_table.add_row("")
+    net_table.add_row("  Total ↓", Text(f"{format_bytes(net['rx_bytes'])}", style=CREAM))
+    net_table.add_row("  Total ↑", Text(f"{format_bytes(net['tx_bytes'])}", style=CREAM))
+
+    net_body = Table.grid(expand=True)
+    net_body.add_row(net_text)
+    net_body.add_row(net_table)
+    net_quip_display = Text()
+    net_quip_display.append(f"\n  \"{net_quip_visible}", style=f"italic {DIM_GOLD}")
+    if net_cursor:
+        net_quip_display.append(net_cursor, style=f"bold {GOLD}")
+    else:
+        net_quip_display.append("\"", style=f"italic {DIM_GOLD}")
+    net_body.add_row(net_quip_display)
+
+    net_panel = Panel(
+        net_body,
+        title=Text(" ◈ NETWORK ◈ ", style=f"bold {GOLD}"),
+        border_style=DIM_GOLD,
+        box=box.ROUNDED,
+        padding=(1, 1),
+    )
+
+    # ── Compose layout ──
+    layout = Table.grid(expand=True)
+    layout.add_row(header)
+    layout.add_row(bat_panel)
+    layout.add_row(net_panel)
+
+    footer = Text("  Press Ctrl+C to dismiss Alfred. He will not be offended. Much.", style=f"italic {SLATE}")
+    layout.add_row(Align.center(footer))
+
+    # ── ASCII art space ──────────────────────────────────────────────────
+    # Add your ASCII art between the triple-quote marks below.
+    ASCII_ART = """\
+
+⠈⠙⠲⢶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣿⡀⠀⠀⠀⠀⠀⠀⠀⡄⠀⠀⡄⠀⠀⠀⠀⠀⠀⠀⣼⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣿⠟⠓⠉
+⠀⠀⠀⠀⠈⠙⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⣄⠀⠀⠀⠀⠀⢀⣧⣶⣦⣇⠀⠀⠀⠀⠀⢀⣼⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠟⠉⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠙⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⣶⣶⣶⣶⣾⣿⣿⣿⣿⣶⣶⣶⣶⣶⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠟⠁⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠸⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡏⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡇⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠛⠛⠛⠛⠛⠛⠛⠿⠿⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡿⠿⠿⠟⠛⠛⠛⠛⠛⠛⠃⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠙⠻⢿⣿⣿⣿⣿⣿⣿⣿⣿⠟⠛⠉⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠉⠻⣿⣿⣿⡿⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠹⣿⡟⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠛⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
+
+"""
+    if ASCII_ART.strip():
+        art_text = Text(ASCII_ART, style=DIM_GOLD)
+        layout.add_row(Align.center(art_text))
+
+    # ── Animated eye candy ───────────────────────────────────────────────
+    scan_w = 48
+    scan_pos = int((now * 8) % (scan_w * 2))
+    if scan_pos >= scan_w:
+        scan_pos = scan_w * 2 - scan_pos - 1
+    scan_line = Text()
+    scan_chars = "░▒▓█▓▒░"
+    glow_half = len(scan_chars) // 2
+    for i in range(scan_w):
+        dist = abs(i - scan_pos)
+        if dist <= glow_half:
+            ch = scan_chars[dist]
+            bright = 1.0 - (dist / (glow_half + 1))
+            r = int(212 * bright + 50 * (1 - bright))
+            g = int(175 * bright + 40 * (1 - bright))
+            b = int(55 * bright + 30 * (1 - bright))
+            scan_line.append(ch, style=f"#{r:02x}{g:02x}{b:02x}")
+        else:
+            scan_line.append("·", style="#222222")
+
+    wave_w = 48
+    wave_line = Text()
+    wave_syms = " ·∘○◎●◎○∘·"
+    for i in range(wave_w):
+        phase = now * 2.5 - i * 0.35
+        val = (math.sin(phase) + 1) / 2
+        idx = int(val * (len(wave_syms) - 1))
+        bright = val
+        r = int(160 * bright + 20 * (1 - bright))
+        g = int(210 * bright + 30 * (1 - bright))
+        b = int(219 * bright + 40 * (1 - bright))
+        wave_line.append(wave_syms[idx], style=f"#{r:02x}{g:02x}{b:02x}")
+
+    orb_phases = [now * 1.2, now * 1.2 + 2.09, now * 1.2 + 4.19]
+    orb_chars = ["◆", "◇", "◆"]
+    orb_colors = [GOLD, ICE_BLUE, JADE]
+    status_line = Text()
+    status_line.append("  ⟨ ", style=DIM_GOLD)
+    for j, (ph, ch, col) in enumerate(zip(orb_phases, orb_chars, orb_colors)):
+        pulse = (math.sin(ph) + 1) / 2
+        if pulse > 0.5:
+            status_line.append(ch, style=f"bold {col}")
+        else:
+            status_line.append("·", style="#333333")
+        if j < 2:
+            status_line.append("  ", style=DIM_GOLD)
+    status_line.append(" ⟩  ", style=DIM_GOLD)
+
+    spin_frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    spin_idx = int(now * 10) % len(spin_frames)
+    status_line.append(spin_frames[spin_idx], style=f"bold {GOLD}")
+    status_line.append("  WAYNE SYSTEMS ACTIVE  ", style=f"{SLATE}")
+    spin_idx2 = int(now * 10 + 5) % len(spin_frames)
+    status_line.append(spin_frames[spin_idx2], style=f"bold {GOLD}")
+
+    candy = Table.grid(expand=True)
+    candy.add_row(Align.center(scan_line))
+    candy.add_row(Align.center(wave_line))
+    candy.add_row(Align.center(Text()))
+    candy.add_row(Align.center(status_line))
+
+    layout.add_row(candy)
+
+    return layout
+
+
+def main():
+    signal.signal(signal.SIGINT, lambda *_: (console.print(
+        f"\n  [italic {DIM_GOLD}]\"Very good, sir. I shall be here when you need me.\"[/]\n"
+    ), sys.exit(0)))
+
+    console.clear()
+    with Live(render(), console=console, refresh_per_second=30, screen=True) as live:
+        while True:
+            time.sleep(1 / 30)
+            live.update(render())
+
+if __name__ == "__main__":
+    main()
