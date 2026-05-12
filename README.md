@@ -16,35 +16,7 @@ A terminal system monitor themed as Alfred Pennyworth, Bruce Wayne's loyal butle
 
 ## Screenshot
 
-```
-╔══════════════════════════════════════════════════════════╗
-║               ⚜  A L F R E D  ⚜                        ║
-║  Good evening, Master Wayne. The night shift approaches. ║
-║  Monday, May 12 — 21:48:45                               ║
-╚══════════════════════════════════════════════════════════╝
-╭──────────────────── ◈ RESERVES ◈ ────────────────────────╮
-│  🔋 POWER CELL  DISCHARGING  ●                           │
-│    48%  ██████████████░░░░░░░░░░░░░░░░░░                 │
-│    Draw         7.3W                                      │
-│    Remaining    2h 9m                                     │
-│    Health       88.0%                                     │
-│    Cycles       179                                       │
-│  "Running a touch low, Master Wayne. Do consider a▌       │
-╰──────────────────────────────────────────────────────────╯
-╭───────────────────── ◈ NETWORK ◈ ────────────────────────╮
-│  📡 COMMS LINK  EE-S9K3QP                                │
-│    Signal  ▂▃▅▆█  71%  (-60 dBm)                        │
-│    5.5 GHz  •  292.5 Mb/s                                │
-│    Download    12.4 KB/s                                  │
-│    ↓ ▁▁▁▁▃▅▇█▆▅▃▂▁▁▃▅▆▇█▇▅                             │
-│    Upload      1.2 KB/s                                   │
-│    ↑ ▁▁▁▂▃▂▁▁▁▂▃▅▃▂▁▁▁▂▃▂▁                             │
-│  "Splendid reception, sir. Your network is as reliable▌   │
-╰──────────────────────────────────────────────────────────╯
-       ·····▒▓█▓▒·····································
-        ·∘○◎●◎○∘· ·∘○◎●◎○∘· ·∘○◎●◎○∘· ·∘○◎●◎
-          ⟨ ◆  ◇  ◆ ⟩  ⠋  WAYNE SYSTEMS ACTIVE  ⠴
-```
+![image](screenshots/screenshot_example.png)
 
 ## Requirements
 
